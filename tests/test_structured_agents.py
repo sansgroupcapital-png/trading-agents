@@ -11,13 +11,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tradingagents.agents.analysts.sentiment_analyst import create_sentiment_analyst
 from tradingagents.agents.managers.research_manager import create_research_manager
 from tradingagents.agents.schemas import (
     PortfolioRating,
     ResearchPlan,
+    SentimentBand,
+    SentimentReport,
     TraderAction,
     TraderProposal,
     render_research_plan,
+    render_sentiment_report,
     render_trader_proposal,
 )
 from tradingagents.agents.trader.trader import create_trader
@@ -230,3 +234,137 @@ class TestResearchManagerAgent:
         rm = create_research_manager(llm)
         result = rm(_make_rm_state())
         assert result["investment_plan"] == plain_response
+
+
+# ---------------------------------------------------------------------------
+# SentimentReport schema and render
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestRenderSentimentReport:
+    def test_required_fields_present(self):
+        r = SentimentReport(
+            overall_score=7.2,
+            overall_band=SentimentBand.BULLISH,
+            confidence="high",
+            narrative="TSLA sentiment is strongly positive driven by retail enthusiasm.",
+        )
+        md = render_sentiment_report(r)
+        assert "**Overall Sentiment:** **Bullish**" in md
+        assert "Score: 7.2/10" in md
+        assert "Confidence: high" in md
+        assert "TSLA sentiment is strongly positive" in md
+
+    def test_score_formatted_to_one_decimal(self):
+        r = SentimentReport(
+            overall_score=6.0,
+            overall_band=SentimentBand.MILDLY_BULLISH,
+            confidence="medium",
+            narrative="Mixed signals.",
+        )
+        md = render_sentiment_report(r)
+        assert "6.0/10" in md
+
+    def test_all_bands_render(self):
+        for band in SentimentBand:
+            r = SentimentReport(
+                overall_score=5.0,
+                overall_band=band,
+                confidence="low",
+                narrative="Test.",
+            )
+            md = render_sentiment_report(r)
+            assert band.value in md
+
+    def test_narrative_preserved_intact(self):
+        narrative = "Line one.\n\nLine two.\n\n| Col | Val |\n|-----|-----|\n| A   | B   |"
+        r = SentimentReport(
+            overall_score=4.5,
+            overall_band=SentimentBand.NEUTRAL,
+            confidence="medium",
+            narrative=narrative,
+        )
+        md = render_sentiment_report(r)
+        assert narrative in md
+
+    def test_score_bounds(self):
+        import pytest as _pytest
+        from pydantic import ValidationError
+        with _pytest.raises(ValidationError):
+            SentimentReport(
+                overall_score=11.0,
+                overall_band=SentimentBand.BULLISH,
+                confidence="high",
+                narrative="Out of range.",
+            )
+        with _pytest.raises(ValidationError):
+            SentimentReport(
+                overall_score=-1.0,
+                overall_band=SentimentBand.BEARISH,
+                confidence="low",
+                narrative="Out of range.",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Sentiment Analyst node
+# ---------------------------------------------------------------------------
+
+
+def _make_analyst_state():
+    from langchain_core.messages import HumanMessage
+    return {
+        "messages": [HumanMessage(content="Analyze TSLA sentiment.")],
+        "company_of_interest": "TSLA",
+        "trade_date": "2024-01-15",
+    }
+
+
+def _make_analyst_llm(structured_result):
+    """LLM mock for the sentiment analyst.
+
+    The analyst uses format_messages then invoke_structured_or_freetext, which
+    calls structured_llm.invoke(formatted_messages) directly.
+    """
+    llm = MagicMock()
+    llm.with_structured_output.return_value.invoke.return_value = structured_result
+    return llm
+
+
+@pytest.mark.unit
+class TestSentimentAnalystStructured:
+    def test_structured_output_populates_sentiment_report(self):
+        structured = SentimentReport(
+            overall_score=7.2,
+            overall_band=SentimentBand.BULLISH,
+            confidence="high",
+            narrative="Retail very bullish on TSLA this week.",
+        )
+        llm = _make_analyst_llm(structured)
+        analyst = create_sentiment_analyst(llm)
+        result = analyst(_make_analyst_state())
+        assert "Score: 7.2/10" in result["sentiment_report"]
+        assert "Bullish" in result["sentiment_report"]
+        assert "Retail very bullish" in result["sentiment_report"]
+
+    def test_sentiment_report_in_messages(self):
+        """The rendered report should also appear in the messages state."""
+        structured = SentimentReport(
+            overall_score=5.0,
+            overall_band=SentimentBand.NEUTRAL,
+            confidence="medium",
+            narrative="Mixed signals this week.",
+        )
+        llm = _make_analyst_llm(structured)
+        analyst = create_sentiment_analyst(llm)
+        result = analyst(_make_analyst_state())
+        assert result["messages"][-1].content == result["sentiment_report"]
+
+    def test_falls_back_to_freetext_when_structured_unavailable(self):
+        llm = MagicMock()
+        llm.with_structured_output.side_effect = NotImplementedError("unsupported")
+        llm.invoke.return_value = MagicMock(content="Raw prose fallback report.")
+        analyst = create_sentiment_analyst(llm)
+        result = analyst(_make_analyst_state())
+        assert "Raw prose fallback report." in result["sentiment_report"]
